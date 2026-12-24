@@ -1,0 +1,561 @@
+name: Pull Request Automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  checks: write
+
+jobs:
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        id: eslint-run
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run lint -- --format stylish > eslint-report.txt 2>&1 || ESLINT_EXIT_CODE=$?
+          echo "exit_code=${ESLINT_EXIT_CODE:-0}" >> "$GITHUB_OUTPUT"
+          echo "ESLINT_REPORT<<EOF" >> "$GITHUB_ENV"
+          cat eslint-report.txt >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Run Prettier format check
+        id: prettier-run
+        continue-on-error: true
+        run: |
+          set +e
+          npx prettier --check "src/**/*.js" > prettier-report.txt 2>&1
+          PRETTIER_EXIT_CODE=$?
+          set -e
+          echo "exit_code=${PRETTIER_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "PRETTIER_REPORT<<EOF" >> "$GITHUB_ENV"
+          cat prettier-report.txt >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Determine code quality status
+        id: quality-status
+        run: |
+          if [ "${{ steps.eslint-run.outputs.exit_code }}" == "0" ] && [ "${{ steps.prettier-run.outputs.exit_code }}" == "0" ]; then
+            echo "status=✅ PASSED" >> "$GITHUB_OUTPUT"
+            echo "overall=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=❌ FAILED" >> "$GITHUB_OUTPUT"
+            echo "overall=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post Code Quality Report comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const eslintStatus = '${{ steps.quality-status.outputs.overall }}' === 'success' ? '✅ Passed' : '❌ Failed';
+            const prettierStatus = '${{ steps.prettier-run.outputs.exit_code }}' === '0' ? '✅ Passed' : '❌ Failed';
+            const eslintReport = process.env.ESLINT_REPORT || '*No ESLint output available*';
+            const prettierReport = process.env.PRETTIER_REPORT || '*No Prettier output available*';
+
+            const body = `## 📊 Code Quality Report
+
+**Overall Status:** ${{ steps.quality-status.outputs.status }}
+
+### ESLint
+**Status:** ${eslintStatus}
+
+<details>
+<summary>View ESLint Results</summary>
+
+\`\`\`
+${eslintReport}
+\`\`\`
+</details>
+
+### Prettier
+**Status:** ${prettierStatus}
+
+<details>
+<summary>View Prettier Results</summary>
+
+\`\`\`
+${prettierReport}
+\`\`\`
+</details>
+
+---
+*Workflow: \`${{ github.workflow }}\` | Run: \`${{ github.run_id }}\`*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
+
+      - name: Fail job on quality issues
+        if: steps.quality-status.outputs.overall == 'failure'
+        run: |
+          echo "Code quality checks failed. See the PR comment for details."
+          exit 1
+
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run test suite with coverage
+        id: test-run
+        continue-on-error: true
+        run: |
+          set +e
+          npm test -- --coverage --coverageReporters=text --coverageReporters=json-summary --coverageReporters=lcov > test-output.txt 2>&1
+          TEST_EXIT_CODE=$?
+          set -e
+          echo "exit_code=${TEST_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "TEST_OUTPUT<<EOF" >> "$GITHUB_ENV"
+          cat test-output.txt >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Extract coverage summary
+        id: coverage-summary
+        run: |
+          if [ -f coverage/coverage-summary.json ]; then
+            LINES=$(node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync('coverage/coverage-summary.json','utf8'));console.log(d.total.lines.pct || 0);")
+            STATEMENTS=$(node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync('coverage/coverage-summary.json','utf8'));console.log(d.total.statements.pct || 0);")
+            FUNCTIONS=$(node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync('coverage/coverage-summary.json','utf8'));console.log(d.total.functions.pct || 0);")
+            BRANCHES=$(node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync('coverage/coverage-summary.json','utf8'));console.log(d.total.branches.pct || 0);")
+            echo "lines=${LINES}" >> "$GITHUB_OUTPUT"
+            echo "statements=${STATEMENTS}" >> "$GITHUB_OUTPUT"
+            echo "functions=${FUNCTIONS}" >> "$GITHUB_OUTPUT"
+            echo "branches=${BRANCHES}" >> "$GITHUB_OUTPUT"
+          else
+            echo "lines=N/A" >> "$GITHUB_OUTPUT"
+            echo "statements=N/A" >> "$GITHUB_OUTPUT"
+            echo "functions=N/A" >> "$GITHUB_OUTPUT"
+            echo "branches=N/A" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report-${{ github.run_id }}
+          path: |
+            coverage/
+            test-output.txt
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Post Test Coverage Report comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const testStatus = '${{ steps.test-run.outputs.exit_code }}' === '0' ? '✅ Passed' : '❌ Failed';
+            const testOutput = process.env.TEST_OUTPUT || '*No test output available*';
+            const lines = '${{ steps.coverage-summary.outputs.lines }}';
+            const statements = '${{ steps.coverage-summary.outputs.statements }}';
+            const functions = '${{ steps.coverage-summary.outputs.functions }}';
+            const branches = '${{ steps.coverage-summary.outputs.branches }}';
+
+            const body = `## 🧪 Test Coverage Report
+
+**Test Status:** ${testStatus}
+
+### Coverage Summary
+| Metric | Value |
+|--------|-------|
+| Lines | ${lines}% |
+| Statements | ${statements}% |
+| Functions | ${functions}% |
+| Branches | ${branches}% |
+
+<details>
+<summary>View Test Output</summary>
+
+\`\`\`
+${testOutput}
+\`\`\`
+</details>
+
+---
+*Workflow: \`${{ github.workflow }}\` | Run: \`${{ github.run_id }}\`*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
+
+      - name: Fail job on test failures
+        if: steps.test-run.outputs.exit_code != '0'
+        run: |
+          echo "Tests failed. See the PR comment for details."
+          exit 1
+
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run dependency vulnerability audit
+        id: npm-audit
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --audit-level=moderate --json > audit-report.json 2> audit-error.txt
+          AUDIT_EXIT_CODE=$?
+          set -e
+          echo "exit_code=${AUDIT_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          if [ -s audit-report.json ]; then
+            echo "report_available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "report_available=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "AUDIT_ERROR<<EOF" >> "$GITHUB_ENV"
+          cat audit-error.txt >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Summarize dependency audit
+        id: audit-summary
+        run: |
+          if [ "${{ steps.npm-audit.outputs.report_available }}" == "true" ]; then
+            VULN_COUNT=$(node -e "
+              try {
+                const fs = require('fs');
+                const data = JSON.parse(fs.readFileSync('audit-report.json','utf8'));
+                const count = data.metadata ? data.metadata.vulnerabilities : {};
+                console.log(JSON.stringify(count));
+              } catch (e) {
+                console.log('{}');
+              }
+            ")
+            echo "vulnerabilities=${VULN_COUNT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "vulnerabilities={}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Scan for secrets in code changes
+        id: secret-scan
+        continue-on-error: true
+        run: |
+          set +e
+          # Scan for common secret patterns in the changed files
+          SECRET_PATTERNS='(password|passwd|pwd|secret|token|key|api_key|apikey|auth)\s*[:=]\s*["'"'"''][^"'"'"''\s]{8,}["'"'"'']'
+          MATCHES=$(git diff --name-only origin/main...HEAD 2>/dev/null | xargs -I {} grep -HnEi "${SECRET_PATTERNS}" {} 2>/dev/null || true)
+          if [ -z "${MATCHES}" ]; then
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+            echo "SECRET_FINDINGS=No potential secrets detected in changed files." >> "$GITHUB_ENV"
+          else
+            echo "exit_code=1" >> "$GITHUB_OUTPUT"
+            echo "SECRET_FINDINGS<<EOF" >> "$GITHUB_ENV"
+            echo "${MATCHES}" >> "$GITHUB_ENV"
+            echo "EOF" >> "$GITHUB_ENV"
+          fi
+          set -e
+
+      - name: Determine security status
+        id: security-status
+        run: |
+          if [ "${{ steps.npm-audit.outputs.exit_code }}" == "0" ] && [ "${{ steps.secret-scan.outputs.exit_code }}" == "0" ]; then
+            echo "status=✅ PASSED" >> "$GITHUB_OUTPUT"
+            echo "overall=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=⚠️ ISSUES DETECTED" >> "$GITHUB_OUTPUT"
+            echo "overall=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post Security Scan Report comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const auditStatus = '${{ steps.npm-audit.outputs.exit_code }}' === '0' ? '✅ No vulnerabilities found' : '⚠️ Vulnerabilities detected';
+            const secretStatus = '${{ steps.secret-scan.outputs.exit_code }}' === '0' ? '✅ No secrets detected' : '⚠️ Potential secrets detected';
+            const vulnSummary = JSON.parse('${{ steps.audit-summary.outputs.vulnerabilities }}'.replace(/'/g, '"') || '{}');
+            const vulnText = Object.keys(vulnSummary).length > 0
+              ? Object.entries(vulnSummary).map(([k, v]) => `- ${k}: ${v}`).join('\n')
+              : '- No vulnerability data available';
+            const secretFindings = process.env.SECRET_FINDINGS || '*No secret scan output available*';
+
+            const body = `## 🔒 Security Scan Report
+
+**Overall Status:** ${{ steps.security-status.outputs.status }}
+
+### Vulnerabilities
+**Status:** ${auditStatus}
+
+Dependencies scanned via \`npm audit\`.
+
+<details>
+<summary>View Vulnerability Summary</summary>
+
+${vulnText}
+</details>
+
+### Dependencies
+- Total dependencies scanned: package-lock.json + node_modules
+- Audit severity threshold: moderate and above
+
+### Secret Scan
+**Status:** ${secretStatus}
+
+<details>
+<summary>View Secret Scan Findings</summary>
+
+\`\`\`
+${secretFindings}
+\`\`\`
+</details>
+
+---
+*Workflow: \`${{ github.workflow }}\` | Run: \`${{ github.run_id }}\`*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
+
+      - name: Upload security report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-report-${{ github.run_id }}
+          path: |
+            audit-report.json
+            audit-error.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Fail job on security issues
+        if: steps.security-status.outputs.overall == 'failure'
+        run: |
+          echo "Security scan failed. See the PR comment for details."
+          exit 1
+
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        id: app-build
+        continue-on-error: true
+        run: |
+          set +e
+          npm run build > build-log.txt 2>&1
+          BUILD_EXIT_CODE=$?
+          set -e
+          echo "exit_code=${BUILD_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "BUILD_LOG<<EOF" >> "$GITHUB_ENV"
+          cat build-log.txt >> "$GITHUB_ENV"
+          echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Start application and validate endpoints
+        id: endpoint-validation
+        continue-on-error: true
+        run: |
+          set +e
+          timeout 30s npm start &
+          APP_PID=$!
+          echo "app_pid=${APP_PID}" >> "$GITHUB_OUTPUT"
+
+          # Wait for server to be ready
+          for i in {1..30}; do
+            if curl -fsS http://localhost:3000/health > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          ENDPOINT_RESULTS=""
+          FAILED=0
+
+          # Validate health endpoint
+          if curl -fsS http://localhost:3000/health -o /tmp/health.json; then
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}✅ GET /health\n$(cat /tmp/health.json)\n\n"
+          else
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}❌ GET /health failed\n"
+            FAILED=1
+          fi
+
+          # Validate root endpoint
+          if curl -fsS http://localhost:3000/ -o /tmp/root.json; then
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}✅ GET /\n$(cat /tmp/root.json)\n\n"
+          else
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}❌ GET / failed\n"
+            FAILED=1
+          fi
+
+          # Validate API endpoints if they exist
+          if curl -fsS http://localhost:3000/api -o /tmp/api.json 2>/dev/null; then
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}✅ GET /api\n$(cat /tmp/api.json)\n\n"
+          else
+            ENDPOINT_RESULTS="${ENDPOINT_RESULTS}ℹ️ GET /api not available or returned non-2xx\n"
+          fi
+
+          kill ${APP_PID} 2>/dev/null || true
+
+          echo "exit_code=${FAILED}" >> "$GITHUB_OUTPUT"
+          printf "ENDPOINT_RESULTS<<EOF\n${ENDPOINT_RESULTS}\nEOF\n" >> "$GITHUB_ENV"
+          set -e
+
+      - name: Create deployment preview artifacts
+        id: preview-artifacts
+        if: always()
+        run: |
+          mkdir -p deployment-preview
+          echo "# Deployment Preview" > deployment-preview/README.md
+          echo "Build run: ${{ github.run_id }}" >> deployment-preview/README.md
+          echo "Commit: ${{ github.sha }}" >> deployment-preview/README.md
+          echo "PR: ${{ github.event.pull_request.number }}" >> deployment-preview/README.md
+          echo "Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> deployment-preview/README.md
+          if [ -f build-log.txt ]; then
+            cp build-log.txt deployment-preview/
+          fi
+          echo "preview_created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build validation artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-validation-${{ github.run_id }}
+          path: |
+            deployment-preview/
+            build-log.txt
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Determine build status
+        id: build-status
+        run: |
+          if [ "${{ steps.app-build.outputs.exit_code }}" == "0" ] && [ "${{ steps.endpoint-validation.outputs.exit_code }}" == "0" ]; then
+            echo "status=✅ PASSED" >> "$GITHUB_OUTPUT"
+            echo "overall=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=❌ FAILED" >> "$GITHUB_OUTPUT"
+            echo "overall=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post Build Validation comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const buildStatus = '${{ steps.app-build.outputs.exit_code }}' === '0' ? '✅ Build successful' : '❌ Build failed';
+            const endpointStatus = '${{ steps.endpoint-validation.outputs.exit_code }}' === '0' ? '✅ Endpoints accessible' : '❌ Endpoint validation failed';
+            const buildLog = process.env.BUILD_LOG || '*No build log available*';
+            const endpointResults = process.env.ENDPOINT_RESULTS || '*No endpoint validation results available*';
+
+            const body = `## 🚀 Build Validation
+
+**Overall Status:** ${{ steps.build-status.outputs.status }}
+
+### Build Status
+${buildStatus}
+
+<details>
+<summary>View Build Log</summary>
+
+\`\`\`
+${buildLog}
+\`\`\`
+</details>
+
+### Endpoint Accessibility
+${endpointStatus}
+
+<details>
+<summary>View Endpoint Validation Results</summary>
+
+\`\`\`
+${endpointResults}
+\`\`\`
+</details>
+
+### Deployment Preview
+Deployment preview artifacts have been generated and uploaded for this pull request.
+
+---
+*Workflow: \`${{ github.workflow }}\` | Run: \`${{ github.run_id }}\`*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
+
+      - name: Fail job on build validation failure
+        if: steps.build-status.outputs.overall == 'failure'
+        run: |
+          echo "Build validation failed. See the PR comment for details."
+          exit 1
